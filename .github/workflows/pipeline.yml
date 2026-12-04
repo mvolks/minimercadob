@@ -56,3 +56,35 @@ jobs:
 
       - name: Build com compileall
         run: python -m compileall -q app scripts tasks.py
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ vars.DOCKERHUB_USERNAME }}/devops-market:${{ github.sha }}
+    steps:
+      - name: Baixar codigo
+        uses: actions/checkout@v6
+
+      - name: Build da imagem Docker
+        run: docker build -f Dockerfile -t "$IMAGE" .
+
+      - name: Analise de vulnerabilidades com Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+      - name: Autenticar no Docker Hub
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Publicar no Docker Hub
+        if: github.event_name == 'push'
+        run: docker push "$IMAGE"
