@@ -61,13 +61,14 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     env:
+      IMAGE_NAME: ${{ vars.DOCKERHUB_USERNAME }}/devops-market
       IMAGE: ${{ vars.DOCKERHUB_USERNAME }}/devops-market:${{ github.sha }}
     steps:
       - name: Baixar codigo
         uses: actions/checkout@v6
 
       - name: Build da imagem Docker
-        run: docker build -f Dockerfile -t "$IMAGE" .
+        run: docker build -f Dockerfile --build-arg COMMIT_SHA=${{ github.sha }} -t "$IMAGE" .
 
       - name: Analise de vulnerabilidades com Trivy
         uses: aquasecurity/trivy-action@v0.36.0
@@ -85,6 +86,47 @@ jobs:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Publicar no Docker Hub
+      - name: Publicar no Docker Hub (tag do commit e tag da branch)
         if: github.event_name == 'push'
-        run: docker push "$IMAGE"
+        run: |
+          BRANCH_TAG=$(echo "$GITHUB_REF_NAME" | tr '/' '-')
+          docker tag "$IMAGE" "$IMAGE_NAME:$BRANCH_TAG"
+          docker push "$IMAGE"
+          docker push "$IMAGE_NAME:$BRANCH_TAG"
+
+  deploy:
+    needs: release
+    if: github.event_name == 'push' && vars.RENDER_APP_URL != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Acionar Deploy Hook do Render
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: curl --fail --silent --show-error --request POST "$RENDER_DEPLOY_HOOK_URL" > /dev/null
+
+      - name: Health check do Minimercado (aguarda a nova versao)
+        env:
+          APP_URL: ${{ vars.RENDER_APP_URL }}
+        run: |
+          for tentativa in $(seq 1 36); do
+            RESPOSTA=$(curl --fail --silent "$APP_URL/api/health" || true)
+            echo "Tentativa $tentativa: $RESPOSTA"
+            if echo "$RESPOSTA" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get('status') == 'ok' and d.get('commit') == sys.argv[1] else 1)" "$GITHUB_SHA" 2>/dev/null; then
+              echo "Aplicacao respondeu com o commit $GITHUB_SHA"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Falha no health check"
+          exit 1
+
+  dast:
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: ZAP Baseline (DAST passivo)
+        uses: zaproxy/action-baseline@v0.15.0
+        with:
+          target: ${{ vars.RENDER_APP_URL }}
+          fail_action: false
+          allow_issue_writing: false
